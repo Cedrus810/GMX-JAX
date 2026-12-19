@@ -1,0 +1,16 @@
+GROMACS 2026
+PASS GMX real=32 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=32 frames=100 max_abs E=0.000142246 F=0.0396304 strain=0.00328323
+PASS MP-small graph, permutation and additive forces
+GROMACS 2026
+PASS GMX real=64 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=64 frames=100 max_abs E=1.57368e-05 F=0.000498995 strain=2.46093e-05
+PASS MP-small graph, permutation and additive forces
+GROMACS 2027
+PASS GMX real=32 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=32 frames=100 max_abs E=0.000142246 F=0.0396304 strain=0.00328323
+PASS MP-small graph, permutation and additive forces
+GROMACS 2027
+PASS GMX real=64 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=64 frames=100 max_abs E=1.57368e-05 F=0.000498995 strain=2.46093e-05
+PASS MP-small graph, permutation and additive forces

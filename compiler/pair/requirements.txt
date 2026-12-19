@@ -1,0 +1,8 @@
+jax==0.12.1
+jaxlib==0.12.1
+numpy==2.5.5
+scipy==1.18.1
+ml_dtypes==0.7.0
+opt_einsum==3.4.0
+absl-py==2.5.1
+flatbuffers==26.12.11

@@ -1,0 +1,24 @@
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'accum' for 'sm_86'
+ptxas info    : Function properties for accum
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 192.199 ms
+ptxas info    : Compiling entry function 'produce' for 'sm_86'
+ptxas info    : Function properties for produce
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers, 368 bytes cmem[0]
+ptxas info    : Compile time = 4.592 ms
+ptxas info    : 0 bytes gmem
+ptxas info    : Compiling entry function 'accum' for 'sm_89'
+ptxas info    : Function properties for accum
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 10 registers, used 0 barriers, 372 bytes cmem[0]
+ptxas info    : Compile time = 152.532 ms
+ptxas info    : Compiling entry function 'produce' for 'sm_89'
+ptxas info    : Function properties for produce
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 8 registers, used 0 barriers, 368 bytes cmem[0]
+ptxas info    : Compile time = 6.326 ms
+B2_FAIL PJRT target mismatch; no CPU fallback is allowed
+PASS CPU plugin rejected as CUDA target

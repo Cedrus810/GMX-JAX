@@ -1,9 +1,19 @@
-add_library(gmx_nnpot_aot_runtime STATIC
-    src/runtime_stub.cpp
-)
-
-target_include_directories(gmx_nnpot_aot_runtime
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-)
+if(NOT EXISTS "${PJRT_INCLUDE_DIR}/pjrt_c_api.h")
+    message(STATUS "PJRT headers missing. Building ABI stub only.")
+    add_library(gmx_nnpot_aot_runtime STATIC src/runtime_stub.cpp)
+else()
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+    add_library(gmx_nnpot_aot_runtime SHARED src/runtime.cpp)
+    target_include_directories(gmx_nnpot_aot_runtime PRIVATE "${PJRT_INCLUDE_DIR}")
+    target_link_libraries(gmx_nnpot_aot_runtime PRIVATE OpenSSL::Crypto ${CMAKE_DL_LIBS})
+    add_executable(nnpot_pack ../compiler/pack.cpp)
+    target_include_directories(nnpot_pack PRIVATE src include "${PJRT_INCLUDE_DIR}")
+    target_link_libraries(nnpot_pack PRIVATE OpenSSL::Crypto ${CMAKE_DL_LIBS})
+    add_executable(nnpot_replay ../tests/cross_version/replay.c)
+    set_target_properties(nnpot_replay PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+    target_include_directories(nnpot_replay PRIVATE src)
+    target_link_libraries(nnpot_replay PRIVATE gmx_nnpot_aot_runtime m)
+endif()
+target_include_directories(gmx_nnpot_aot_runtime PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>)

@@ -1,1 +1,5 @@
 * text=auto eol=lf
+*.pb -text
+*.npz -text
+*.gz -text
+tests/cross_version/prepared/** -text

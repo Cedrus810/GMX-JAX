@@ -85,7 +85,7 @@ typedef struct gmx_nnpot_aot_load_args {
     const char* pjrt_plugin_path;   /* Absolute path to PJRT plugin .so */
     const void* package_bytes;      /* Embedded AOT package bytes from TPR */
     size_t package_size;
-    int32_t device_ordinal;         /* Visible CUDA device index */
+    int32_t device_ordinal;         /* P0: -1 CPU, 0 single visible CUDA device */
     uint32_t strict_no_recompile;   /* Non-zero: forbid runtime compilation */
     gmx_nnpot_aot_handle_t** out_handle;
 } gmx_nnpot_aot_load_args_t;
@@ -123,6 +123,10 @@ typedef struct gmx_nnpot_aot_enqueue_args {
     void* signal_event;
 } gmx_nnpot_aot_enqueue_args_t;
 
+/* P0 synchronous reference: serial calls per model, host F64 and U8 mask,
+ * contiguous byte strides (or all zero), EF or EFS matching the package.
+ * Inputs/outputs must be distinct. Bind once, enqueue repeatedly. No JIT.
+ * CUDA streams, device pointers and events are not accepted by this path. */
 gmx_nnpot_aot_status_t gmx_nnpot_aot_load(const gmx_nnpot_aot_load_args_t* args);
 
 gmx_nnpot_aot_status_t gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* args);

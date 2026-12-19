@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "model": "smooth_pair",
+  "atoms": 6,
+  "capacity": 30,
+  "frames": 16,
+  "seed": 20261219
+}

@@ -1,0 +1,22 @@
+g++ (GCC) 16.2.1 20260810
+.plugin/pjrt_c_api.h: OK
+/mnt/c/Users/canna/Documents/Codex/GMX-JAX/core/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so: OK
+PJRT_PLUGIN=/mnt/c/Users/canna/Documents/Codex/GMX-JAX/core/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so
+6c6304ff8005fe24e591b75008c65a01337e122e7b41eb18bb4bef93c96c4936  /mnt/c/Users/canna/Documents/Codex/GMX-JAX/core/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so
+device=cpu/cpu PJRT=0.117
+compile/pair-ef
+device=cpu/cpu PJRT=0.117
+PASS atoms=2 capacity=4 strain=0 frames=100 max_abs=1.42108547e-13
+compile/pair-efs
+device=cpu/cpu PJRT=0.117
+PASS atoms=2 capacity=4 strain=1 frames=100 max_abs=1.42108547e-13
+compile/multi-ef
+device=cpu/cpu PJRT=0.117
+PASS atoms=6 capacity=30 strain=0 frames=16 max_abs=1.70530257e-13
+compile/multi-efs
+device=cpu/cpu PJRT=0.117
+PASS atoms=6 capacity=30 strain=1 frames=16 max_abs=1.70530257e-13
+device=cpu/cpu PJRT=0.117
+MP-small OHH max_abs E=1.57367647e-05 F=0.000498995413 strain=2.46092871e-05
+PASS atoms=3 capacity=6 strain=1 frames=100 max_abs=0.000498995413
+PASS target=cpu host-reference only. Artifacts in /mnt/c/Users/canna/Documents/Codex/GMX-JAX/core/runs/cpu.ggzP5p

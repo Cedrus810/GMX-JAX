@@ -29,6 +29,12 @@ namespace {
     value.struct_size = PJRT_##name##_Args_STRUCT_SIZE
 
 const PJRT_Api* g_api = nullptr;
+PJRT_Client_Compile* original_compile = nullptr;
+size_t compile_calls = 0;
+PJRT_Error* counted_compile(PJRT_Client_Compile_Args* args) {
+    ++compile_calls;
+    return original_compile(args);
+}
 
 template <typename T>
 void require(T condition, const char* message) {
@@ -48,7 +54,8 @@ void check(PJRT_Error* error, const char* operation) {
     message.error = error;
     const char* text = "unknown PJRT error";
     size_t size = std::strlen(text);
-    if (g_api->PJRT_Error_Message(&message) == nullptr) {
+    g_api->PJRT_Error_Message(&message);
+    if (message.message) {
         text = message.message;
         size = message.message_size;
     }
@@ -111,6 +118,10 @@ struct Plugin {
         require(g_api && g_api->struct_size >= PJRT_Api_STRUCT_SIZE,
                 "PJRT API table is truncated");
 
+        static PJRT_Api counted = *g_api;
+        original_compile = counted.PJRT_Client_Compile;
+        counted.PJRT_Client_Compile = counted_compile;
+        g_api = &counted;
         ARGS(Plugin_Initialize, init);
         check(g_api->PJRT_Plugin_Initialize(&init), "Plugin_Initialize");
         ARGS(Client_Create, create);
@@ -129,8 +140,9 @@ struct Plugin {
         devices.client = client;
         check(g_api->PJRT_Client_AddressableDevices(&devices),
               "Client_AddressableDevices");
-        require(devices.num_addressable_devices == 1,
-                "expose exactly one addressable device");
+        require(devices.num_addressable_devices > 0 &&
+                (platform_name == "cpu" || devices.num_addressable_devices == 1),
+                "need a CPU device or exactly one visible GPU");
         device = devices.addressable_devices[0];
     }
 };
@@ -256,6 +268,14 @@ void mode_run(Plugin& plugin, const char* in_path) {
     wait_event(done);
     const auto t3 = std::chrono::steady_clock::now();
 
+    ARGS(Buffer_ElementType, type);
+    type.buffer = out_buf;
+    check(g_api->PJRT_Buffer_ElementType(&type), "Buffer_ElementType");
+    ARGS(Buffer_Dimensions, shape);
+    shape.buffer = out_buf;
+    check(g_api->PJRT_Buffer_Dimensions(&shape), "Buffer_Dimensions");
+    require(type.type == PJRT_Buffer_Type_F32 && shape.num_dims == 1 && shape.dims[0] == 8,
+            "B1 requires an 8-element float32 output");
     std::array<float, 8> host_out{};
     ARGS(Buffer_ToHostBuffer, d2h);
     d2h.src = out_buf;
@@ -284,7 +304,8 @@ void mode_run(Plugin& plugin, const char* in_path) {
         std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
     const auto exec_us =
         std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
-    std::cout << "B1_RUN_PASS compile_calls=0 load_ms=" << load_ms
+    require(compile_calls == 0, "unexpected compile in run mode");
+    std::cout << "B1_RUN_PASS compile_calls=" << compile_calls << " load_ms=" << load_ms
               << " first_exec_us=" << exec_us << " max_error=0\n";
 }
 

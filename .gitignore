@@ -29,11 +29,13 @@ dist/
 *.edr
 *.cpt
 *.log
+!docs/evidence/*.log
 *.pt
 *.pth
 *.model
 *.bin
 *.npz
+!tests/cross_version/prepared/reference_frames.npz
 *.nsys-rep
 *.sqlite
 *.qdrep

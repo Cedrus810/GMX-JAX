@@ -1,0 +1,76 @@
+efs.mlir: OK
+efs.vectors: OK
+LICENSE-MACE-MP: OK
+model_config.json: OK
+options.pb: OK
+parity.json: OK
+PASS: OK
+reference_frames.npz: OK
+Run directory: <LOCAL>/desktop-runs/runs/cpu.Q7NXv5
+g++ (GCC) 16.2.1 20260810
+.plugin/pjrt_c_api.h: OK
+PJRT_PLUGIN=<LOCAL>/core/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so
+6c6304ff8005fe24e591b75008c65a01337e122e7b41eb18bb4bef93c96c4936  <LOCAL>/core/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so
+-- The C compiler identification is GNU 16.2.1
+-- The CXX compiler identification is GNU 16.2.1
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/sbin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/sbin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Found OpenSSL: /usr/lib/libcrypto.so (found version "4.1.1") found components: Crypto
+-- Configuring done (14.9s)
+-- Generating done (1.4s)
+-- Build files have been written to: <LOCAL>/desktop-runs/runs/cpu.Q7NXv5/build
+[1/10] Building C object runtime/CMakeFiles/nnpot_replay.dir/__/tests/cross_version/replay.c.o
+[2/10] Building CXX object interop/CMakeFiles/b1_aot_probe.dir/b1_aot_probe.cpp.o
+[3/10] Building CXX object runtime/CMakeFiles/nnpot_pack.dir/__/compiler/pack.cpp.o
+[4/10] Linking CXX executable runtime/nnpot_pack
+[5/10] Building CXX object runtime/CMakeFiles/gmx_nnpot_aot_runtime.dir/src/runtime.cpp.o
+[6/10] Linking CXX executable interop/b1_aot_probe
+[7/10] Building CXX object interop/CMakeFiles/b2_cuda_probe.dir/b2_cuda_probe.cpp.o
+[8/10] Linking CXX shared library runtime/libgmx_nnpot_aot_runtime.so
+[9/10] Linking CXX executable interop/b2_cuda_probe
+[10/10] Linking C executable runtime/nnpot_replay
+device=cpu/cpu PJRT=0.117
+B1_COMPILE_PASS bytes=5724 compile_ms=789 serialize_ms=14
+B1_RUN_PASS compile_calls=0 load_ms=110 first_exec_us=1599 max_error=0
+compile/pair-ef
+device=cpu/cpu PJRT=0.117
+PASS atoms=2 capacity=4 strain=0 frames=100 max_abs=1.42108547e-13
+compile/pair-efs
+device=cpu/cpu PJRT=0.117
+PASS atoms=2 capacity=4 strain=1 frames=100 max_abs=1.42108547e-13
+compile/multi-ef
+device=cpu/cpu PJRT=0.117
+PASS atoms=6 capacity=30 strain=0 frames=16 max_abs=1.70530257e-13
+compile/multi-efs
+device=cpu/cpu PJRT=0.117
+PASS atoms=6 capacity=30 strain=1 frames=16 max_abs=1.70530257e-13
+device=cpu/cpu PJRT=0.117
+MP-small OHH max_abs E=1.57367647e-05 F=0.000498995413 strain=2.46092871e-05
+PASS atoms=3 capacity=6 strain=1 frames=100 max_abs=0.000498995413
+PASS target=cpu host-reference only. Artifacts in <LOCAL>/desktop-runs/runs/cpu.Q7NXv5
+GROMACS 2026
+PASS GMX real=32 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=32 frames=100 max_abs E=0.000142246 F=0.0396304 strain=0.00328323
+PASS MP-small graph, permutation and additive forces
+GROMACS 2026
+PASS GMX real=64 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=64 frames=100 max_abs E=1.57368e-05 F=0.000498995 strain=2.46093e-05
+PASS MP-small graph, permutation and additive forces
+GROMACS 2027
+PASS GMX real=32 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=32 frames=100 max_abs E=0.000142246 F=0.0396304 strain=0.00328323
+PASS MP-small graph, permutation and additive forces
+GROMACS 2027
+PASS GMX real=64 shifts=45 E=24.1594 shear=-24.3504
+MP-small real=64 frames=100 max_abs E=1.57368e-05 F=0.000498995 strain=2.46093e-05
+PASS MP-small graph, permutation and additive forces
+PASS CPU plugin rejected as CUDA target
+PASS experiment target=cpu log=<LOCAL>/desktop-runs/runs/cpu.Q7NXv5/run.log

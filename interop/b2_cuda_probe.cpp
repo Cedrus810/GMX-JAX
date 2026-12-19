@@ -12,6 +12,10 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <thread>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -41,10 +45,9 @@ void check(PJRT_Error* error, const char* operation) {
     message.error = error;
     const char* text = "unknown PJRT error";
     size_t size = std::strlen(text);
-    if (g_api->PJRT_Error_Message(&message) == nullptr) {
-        text = message.message;
-        size = message.message_size;
-    }
+    g_api->PJRT_Error_Message(&message);
+    text = message.message;
+    size = message.message_size;
     std::string detail(text, size);
     destroy_error(error);
     throw std::runtime_error(std::string(operation) + ": " + detail);
@@ -132,11 +135,12 @@ struct Plugin {
 using CudaError = int;
 using CudaStream = void*;
 constexpr CudaError kCudaSuccess = 0;
-constexpr int kHostToDevice = 1;
+
 constexpr int kDeviceToHost = 2;
 
 struct Cuda {
     void* library = nullptr;
+    CudaError (*mem_info)(size_t*,size_t*) = nullptr;
     CudaError (*get_device_count)(int*) = nullptr;
     CudaError (*set_device)(int) = nullptr;
     CudaError (*malloc)(void**, size_t) = nullptr;
@@ -156,14 +160,11 @@ struct Cuda {
     }
 
     void open() {
-        const char* names[] = {"libcudart.so.12", "libcudart.so.13",
-                               "libcudart.so"};
-        for (const char* name : names) {
-            library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-            if (library) break;
-        }
-        require(library != nullptr,
-                "cannot load libcudart.so.12/.13/.so");
+        const char* name = std::getenv("NNPOT_CUDART");
+        require(name, "export NNPOT_CUDART or use run.sh");
+        library = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+        require(library != nullptr,"cannot load selected libcudart");
+        mem_info = symbol<CudaError (*)(size_t*,size_t*)>("cudaMemGetInfo");
         get_device_count = symbol<CudaError (*)(int*)>("cudaGetDeviceCount");
         set_device = symbol<CudaError (*)(int)>("cudaSetDevice");
         malloc = symbol<CudaError (*)(void**, size_t)>("cudaMalloc");
@@ -205,7 +206,6 @@ struct Driver {
                               unsigned, unsigned, unsigned, unsigned, CUstream,
                               void**, void**) = nullptr;
     CUresult (*module_unload)(CUmodule) = nullptr;
-    CUresult (*ctx_synchronize)() = nullptr;
 
     template <typename F>
     F symbol(const char* name) {
@@ -229,7 +229,6 @@ struct Driver {
                                             unsigned, unsigned, CUstream, void**,
                                             void**)>("cuLaunchKernel");
         module_unload = symbol<CUresult (*)(CUmodule)>("cuModuleUnload");
-        ctx_synchronize = symbol<CUresult (*)()>("cuCtxSynchronize");
         require(init(0) == kCuSuccess, "cuInit failed");
     }
 
@@ -240,37 +239,55 @@ struct Driver {
     }
 };
 
+struct EventGuard {
+    PJRT_Event* event = nullptr;
+    ~EventGuard() noexcept {
+        if (!event || !g_api) return;
+        ARGS(Event_Destroy, destroy);
+        destroy.event = event;
+        (void)g_api->PJRT_Event_Destroy(&destroy);
+    }
+};
+
 void wait_event(PJRT_Event* event) {
     require(event != nullptr, "PJRT returned a null event");
+    EventGuard guard{event};
     ARGS(Event_Await, await);
     await.event = event;
     check(g_api->PJRT_Event_Await(&await), "Event_Await");
-    ARGS(Event_Destroy, destroy);
-    destroy.event = event;
-    check(g_api->PJRT_Event_Destroy(&destroy), "Event_Destroy");
 }
 
 void on_delete(void*, void* user_arg) {
-    auto* count = static_cast<unsigned*>(user_arg);
-    ++*count;
+    static_cast<std::atomic<unsigned>*>(user_arg)->fetch_add(1,std::memory_order_release);
 }
 
-const char* built_in_module() {
-    return R"mlir(module {
-  func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
-    %c = stablehlo.constant dense<1.0> : tensor<8xf32>
-    %r = stablehlo.add %arg0, %c : tensor<8xf32>
-    return %r : tensor<8xf32>
-  }
-})mlir";
-}
-
-// One CUDA kernel is JIT-loaded from PTX through the driver API. It performs
+// CUDA kernels is JIT-loaded from PTX through the driver API. It performs
 // device-side accumulation so the final value never goes through the host.
 const char* accumulator_ptx() {
     return R"ptx(.version 7.0
 .target sm_70
 .address_size 64
+.visible .entry produce(
+    .param .u64 target_ptr,
+    .param .u32 step_number,
+    .param .u32 delay
+) {
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<4>;
+    .reg .f32 %f;
+    mov.u32 %r0, %tid.x;
+    ld.param.u64 %rd0, [target_ptr];
+    cvta.to.global.u64 %rd1, %rd0;
+    ld.param.u32 %r1, [step_number];
+    ld.param.u32 %r2, [delay];
+    nanosleep.u32 %r2;
+    mad.lo.u32 %r3, %r1, 8, %r0;
+    cvt.rn.f32.u32 %f, %r3;
+    mul.wide.u32 %rd2, %r0, 4;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.f32 [%rd3], %f;
+    ret;
+}
 .visible .entry accum(
     .param .u64 out,
     .param .u64 input,
@@ -287,8 +304,10 @@ const char* accumulator_ptx() {
     ld.param.u32 %r3, [n];
     setp.ge.u32 %p, %r0, %r3;
     @%p bra DONE;
-    cvta.to.global.u64 %rd0, out;
-    cvta.to.global.u64 %rd1, input;
+    ld.param.u64 %rd5, [out];
+    ld.param.u64 %rd6, [input];
+    cvta.to.global.u64 %rd0, %rd5;
+    cvta.to.global.u64 %rd1, %rd6;
     mul.wide.u32 %rd2, %r0, 4;
     add.u64 %rd3, %rd0, %rd2;
     add.u64 %rd4, %rd1, %rd2;
@@ -301,6 +320,16 @@ DONE:
 })ptx";
 }
 
+struct ExternalRefGuard {
+    PJRT_Buffer* buffer = nullptr;
+    ~ExternalRefGuard() noexcept {
+        if (!buffer || !g_api) return;
+        ARGS(Buffer_DecreaseExternalReferenceCount, decrease);
+        decrease.buffer = buffer;
+        (void)g_api->PJRT_Buffer_DecreaseExternalReferenceCount(&decrease);
+    }
+};
+
 struct BufferGuard {
     PJRT_Buffer* buffer = nullptr;
     ~BufferGuard() {
@@ -310,34 +339,6 @@ struct BufferGuard {
         (void)g_api->PJRT_Buffer_Destroy(&destroy);
     }
     PJRT_Buffer* release() { auto* value = buffer; buffer = nullptr; return value; }
-};
-
-struct ExternalRefGuard {
-    PJRT_Buffer* buffer = nullptr;
-    explicit ExternalRefGuard(PJRT_Buffer* target, const char* label)
-        : buffer(target) {
-        ARGS(Buffer_IncreaseExternalReferenceCount, inc);
-        inc.buffer = buffer;
-        check(g_api->PJRT_Buffer_IncreaseExternalReferenceCount(&inc), label);
-    }
-    ~ExternalRefGuard() {
-        if (!buffer || !g_api) return;
-        ARGS(Buffer_DecreaseExternalReferenceCount, dec);
-        dec.buffer = buffer;
-        (void)g_api->PJRT_Buffer_DecreaseExternalReferenceCount(&dec);
-    }
-    ExternalRefGuard(const ExternalRefGuard&) = delete;
-    ExternalRefGuard& operator=(const ExternalRefGuard&) = delete;
-};
-
-struct ExecutableGuard {
-    PJRT_LoadedExecutable* executable = nullptr;
-    ~ExecutableGuard() {
-        if (!executable || !g_api || !g_api->PJRT_LoadedExecutable_Destroy) return;
-        ARGS(LoadedExecutable_Destroy, destroy);
-        destroy.executable = executable;
-        (void)g_api->PJRT_LoadedExecutable_Destroy(&destroy);
-    }
 };
 
 void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
@@ -355,54 +356,88 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
     compile.compile_options = compile_options.data();
     compile.compile_options_size = compile_options.size();
     check(g_api->PJRT_Client_Compile(&compile), "Client_Compile");
-    ExecutableGuard executable_guard{compile.executable};
-    PJRT_LoadedExecutable* executable = executable_guard.executable;
 
+    struct LoadedGuard {
+        PJRT_LoadedExecutable* executable = nullptr;
+        ~LoadedGuard() {
+            if (!executable || !g_api) return;
+            ARGS(LoadedExecutable_Destroy, destroy);
+            destroy.executable = executable;
+            (void)g_api->PJRT_LoadedExecutable_Destroy(&destroy);
+        }
+    } loaded{compile.executable};
+
+    ARGS(LoadedExecutable_GetExecutable,g);
+    g.loaded_executable = loaded.executable;
+    check(g_api->PJRT_LoadedExecutable_GetExecutable(&g),"GetExecutable");
+    ARGS(Executable_OutputDimensions, dims);
+    dims.executable = g.executable;
+    check(g_api->PJRT_Executable_OutputDimensions(&dims),"OutputDimensions");
+    ARGS(Executable_OutputElementTypes, types);
+    types.executable = g.executable;
+    check(g_api->PJRT_Executable_OutputElementTypes(&types),"OutputElementTypes");
+    bool correct = dims.num_outputs==1 && dims.dim_sizes[0]==1 && dims.dims[0]==8 &&
+                   types.num_output_types==1 && types.output_types[0]==PJRT_Buffer_Type_F32;
+    ARGS(Executable_Destroy,free_exe);
+    free_exe.executable=g.executable;
+    check(g_api->PJRT_Executable_Destroy(&free_exe),"Executable_Destroy");
+    require(correct,"expected exactly one f32[8] output");
     cuda.open();
     int count = 0;
     cuda.call(cuda.get_device_count(&count), "cudaGetDeviceCount");
     require(count == 1, "CUDA probe requires exactly one visible device");
     cuda.call(cuda.set_device(0), "cudaSetDevice");
-    CudaStream stream = nullptr;
-    cuda.call(cuda.stream_create(&stream), "cudaStreamCreate");
-    auto destroy_stream = [&] { if (stream) cuda.call(cuda.stream_destroy(stream), "cudaStreamDestroy"); stream = nullptr; };
 
-    void* device_input = nullptr;
-    void* device_accum = nullptr;
-    constexpr size_t count_values = 8;
-    constexpr size_t bytes = count_values * sizeof(float);
-    std::array<float, count_values> host_input{1,2,3,4,5,6,7,8};
-    std::array<float, count_values> host_result{};
-    try {
-        cuda.call(cuda.malloc(&device_input, bytes), "cudaMalloc(input)");
-        cuda.call(cuda.malloc(&device_accum, bytes), "cudaMalloc(accumulator)");
-        cuda.call(cuda.memcpy_async(device_input, host_input.data(), bytes,
-                                    kHostToDevice, stream), "cudaMemcpyAsync(H2D)");
-        cuda.call(cuda.memset_async(device_accum, 0, bytes, stream),
-                  "cudaMemsetAsync(accumulator)");
+    CudaStream producer=nullptr, consumer=nullptr;
+    cuda.call(cuda.stream_create(&producer),"producer stream");
+    cuda.call(cuda.stream_create(&consumer),"consumer stream");
+    driver.open();
+    CUmodule module=nullptr;
+    driver.call(driver.module_load_data(&module,accumulator_ptx()),"load PTX");
+    CUfunction write=nullptr, add=nullptr;
+    driver.call(driver.module_get_function(&write,module,"produce"),"producer function");
+    driver.call(driver.module_get_function(&add,module,"accum"),"consumer function");
 
-        unsigned delete_count = 0;
+    constexpr size_t bytes=8*sizeof(float);
+    void *source[2]{}, *sum[2]{};
+    // Probe is a single process. Callback storage outlives every view and client.
+    static std::atomic<unsigned> released[2]{};
+    for(int slot=0;slot<2;++slot) {
+        cuda.call(cuda.malloc(&source[slot],bytes),"allocate source");
+        cuda.call(cuda.malloc(&sum[slot],bytes),"allocate sum");
+    }
+    size_t free_warm=0, free_end=0, total=0;
+    uint32_t random=0x763135;
+    const int64_t shape[]={8};
+    const int64_t minorToMajor[]={0};
+    PJRT_Buffer_MemoryLayout layout{};
+    layout.struct_size=PJRT_Buffer_MemoryLayout_STRUCT_SIZE;
+    layout.type=PJRT_Buffer_MemoryLayout_Type_Tiled;
+    layout.tiled.struct_size=PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+    layout.tiled.minor_to_major=minorToMajor;
+    layout.tiled.minor_to_major_size=1;
+    constexpr uint32_t steps=10000;
+    for(uint32_t step=0;step<steps;++step) {
+        const auto slot=step%2;
+        random=1664525u*random+1013904223u;
+        uint32_t delay=random%10000;
+        void* args[]={&source[slot],&step,&delay};
+        driver.call(driver.launch_kernel(write,1,1,1,8,1,1,0,producer,args,nullptr),"produce");
+        cuda.call(cuda.memset_async(sum[slot],0,bytes,consumer),"clear sum");
         {
-            const int64_t dims[] = {static_cast<int64_t>(count_values)};
             ARGS(Client_CreateViewOfDeviceBuffer, view);
-            view.client = plugin.client;
-            view.device_buffer_ptr = device_input;
-            view.dims = dims;
-            view.num_dims = 1;
-            view.element_type = PJRT_Buffer_Type_F32;
-            view.device = plugin.device;
-            view.on_delete_callback = on_delete;
-            view.on_delete_callback_arg = &delete_count;
-            view.stream = reinterpret_cast<intptr_t>(stream);
-            check(g_api->PJRT_Client_CreateViewOfDeviceBuffer(&view),
-                  "Client_CreateViewOfDeviceBuffer");
+            view.client=plugin.client;
+            view.device=plugin.device;
+            view.device_buffer_ptr=source[slot];
+            view.dims=shape;
+            view.num_dims=1;
+            view.layout=&layout;
+            view.element_type=PJRT_Buffer_Type_F32;
+            view.stream=reinterpret_cast<intptr_t>(producer);
+            view.on_delete_callback=on_delete;
+            view.on_delete_callback_arg=&released[slot];
+            check(g_api->PJRT_Client_CreateViewOfDeviceBuffer(&view),"CreateViewOfDeviceBuffer");
             BufferGuard input{view.buffer};
-
-            // Keep raw pointer stable for the complete CUDA operation; donation is
-            // explicitly forbidden below.
-            ExternalRefGuard input_ref(input.buffer,
-                                       "Buffer_IncreaseExternalReferenceCount(input)");
-
             PJRT_Buffer* input_list[] = {input.buffer};
             PJRT_Buffer** input_lists = input_list;
             PJRT_Buffer* output = nullptr;
@@ -414,7 +449,7 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
             options.num_non_donatable_input_indices = 1;
             PJRT_Event* completion = nullptr;
             ARGS(LoadedExecutable_Execute, execute);
-            execute.executable = executable;
+            execute.executable = loaded.executable;
             execute.options = &options;
             execute.argument_lists = &input_lists;
             execute.output_lists = &output_list;
@@ -423,11 +458,16 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
             execute.device_complete_events = &completion;
             check(g_api->PJRT_LoadedExecutable_Execute(&execute),
                   "LoadedExecutable_Execute");
-            wait_event(completion);
             require(output != nullptr, "PJRT returned no output buffer");
             BufferGuard output_guard{output};
-            ExternalRefGuard output_ref(output,
-                                        "Buffer_IncreaseExternalReferenceCount(output)");
+            wait_event(completion);
+            ExternalRefGuard output_ref_guard{};
+
+            ARGS(Buffer_IncreaseExternalReferenceCount, output_ref);
+            output_ref.buffer = output;
+            check(g_api->PJRT_Buffer_IncreaseExternalReferenceCount(&output_ref),
+                  "Buffer_IncreaseExternalReferenceCount(output)");
+            output_ref_guard.buffer = output;
             ARGS(Buffer_OpaqueDeviceMemoryDataPointer, pointer);
             pointer.buffer = output;
             check(g_api->PJRT_Buffer_OpaqueDeviceMemoryDataPointer(&pointer),
@@ -435,77 +475,58 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
             require(pointer.device_memory_ptr != nullptr,
                     "PJRT output has no opaque CUDA device pointer");
 
-            driver.open();
-            driver.call(driver.ctx_synchronize(), "cuCtxSynchronize(before kernel)");
-            CUcontext context = nullptr;
-            driver.call(driver.ctx_get_current(&context), "cuCtxGetCurrent");
-            require(context != nullptr, "CUDA runtime has no current driver context");
-            CUmodule module = nullptr;
-            driver.call(driver.module_load_data(&module, accumulator_ptx()),
-                        "cuModuleLoadData");
+            auto* output_ptr = pointer.device_memory_ptr;
+
+            uint32_t n=8;
+            void* params[]={&sum[slot],&output_ptr,&n};
+            std::array<float,8> actual{};
+            // Even a launch/copy error must drain the stream before dropping the output reference.
             try {
-                CUfunction function = nullptr;
-                driver.call(driver.module_get_function(&function, module, "accum"),
-                            "cuModuleGetFunction");
-                auto* output_ptr = pointer.device_memory_ptr;
-                auto* accumulator_ptr = device_accum;
-                uint32_t n = count_values;
-                void* kernel_args[] = {&accumulator_ptr, &output_ptr, &n};
-                driver.call(driver.launch_kernel(function, 1, 1, 1, 32, 1, 1, 0,
-                                                 reinterpret_cast<CUstream>(stream),
-                                                 kernel_args, nullptr),
-                            "cuLaunchKernel(accum #1)");
-                driver.call(driver.launch_kernel(function, 1, 1, 1, 32, 1, 1, 0,
-                                                 reinterpret_cast<CUstream>(stream),
-                                                 kernel_args, nullptr),
-                            "cuLaunchKernel(accum #2)");
-                driver.call(driver.ctx_synchronize(), "cuCtxSynchronize(after kernel)");
+                for(int k=0;k<2;++k)
+                    driver.call(driver.launch_kernel(add,1,1,1,32,1,1,0,consumer,params,nullptr),"accum");
+                cuda.call(cuda.memcpy_async(actual.data(),sum[slot],bytes,kDeviceToHost,consumer),"verify D2H");
+                cuda.call(cuda.stream_synchronize(consumer),"consumer completion");
             } catch (...) {
-                (void)driver.module_unload(module);
+                (void)cuda.stream_synchronize(consumer);
                 throw;
             }
-            driver.call(driver.module_unload(module), "cuModuleUnload");
-            cuda.call(cuda.memcpy_async(host_result.data(), device_accum, bytes,
-                                        kDeviceToHost, stream), "cudaMemcpyAsync(D2H)");
-            cuda.call(cuda.stream_synchronize(stream), "cudaStreamSynchronize(D2H)");
-            for (size_t i = 0; i < count_values; ++i) {
-                const float expected = 2.0f * (host_input[i] + 1.0f);
-                require(host_result[i] == expected, "CUDA accumulator parity failure");
-            }
+            for(unsigned i=0;i<8;++i)
+                if(actual[i]!=2.f*(step*8+i+1))
+                    throw std::runtime_error("stale or incorrect result at step "+std::to_string(step));
         }
-        // BufferGuard and ExternalRefGuard for borrowed input have now been destroyed.
-        require(delete_count == 1,
-                "borrowed-buffer delete callback did not fire exactly once before cudaFree");
-        std::cout << "PASS cuda_write=1 pjrt_view=1 pjrt_execute=1 "
-                  << "non_donatable=1 cuda_accumulate=2 max_error=0\n";
-        destroy_stream();
-        cuda.call(cuda.free(device_accum), "cudaFree(accumulator)");
-        cuda.call(cuda.free(device_input), "cudaFree(input)");
-        device_accum = device_input = nullptr;
-    } catch (...) {
-        if (device_accum) (void)cuda.free(device_accum);
-        if (device_input) (void)cuda.free(device_input);
-        destroy_stream();
-        throw;
+        auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+        unsigned expected=step/2+1;
+        while(released[slot].load(std::memory_order_acquire)<expected) {
+            require(std::chrono::steady_clock::now()<deadline,"view release timed out");
+            std::this_thread::yield();
+        }
+        require(released[slot].load()==expected,"duplicate release");
+        if(step==999) cuda.call(cuda.mem_info(&free_warm,&total),"memory sample");
     }
+    cuda.call(cuda.mem_info(&free_end,&total),"memory sample");
+    cuda.call(cuda.stream_synchronize(producer),"producer completion");
+    for(int slot=0;slot<2;++slot) {
+        cuda.call(cuda.free(source[slot]),"free source");
+        cuda.call(cuda.free(sum[slot]),"free sum");
+    }
+    driver.call(driver.module_unload(module),"release PTX");
+    cuda.call(cuda.stream_destroy(consumer),"release consumer");
+    cuda.call(cuda.stream_destroy(producer),"release producer");
+    std::cout<<"PASS synchronous steps="<<steps<<" slots=2 release_callbacks="
+             <<released[0].load()+released[1].load()<<" validation_d2h_bytes="<<steps*bytes
+             <<" device_used_delta_bytes="<<(int64_t(free_warm)-int64_t(free_end))<<"\n";
 }
+} // namespace
 
-}  // namespace
-
-int main(int argc, char** argv) try {
-    require(argc == 3 || argc == 5,
-            "usage: b2_cuda_probe /abs/plugin.so cuda [module.mlir options.pb]");
-    const char* plugin_path = argv[1];
-    const char* target = argv[2];
+int main(int argc,char** argv) try {
+    require(argc==5,"usage: b2_cuda_probe PLUGIN cuda module.mlir options.pb");
     Plugin plugin;
-    plugin.open(plugin_path, target);
+    plugin.open(argv[1],argv[2]);
     Cuda cuda;
     Driver driver;
-    const std::string module = argc == 5 ? read_file(argv[3]) : built_in_module();
-    const std::string options = argc == 5 ? read_file(argv[4]) : std::string();
-    compile_and_run(plugin, cuda, driver, module, options);
+    compile_and_run(plugin,cuda,driver,read_file(argv[3]),read_file(argv[4]));
     return 0;
 } catch (const std::exception& error) {
-    std::cerr << "B2_FAIL " << error.what() << "\n";
+    std::cerr<<"B2_FAIL "<<error.what()<<"\n";
     return 1;
 }
