@@ -1,0 +1,49 @@
+# Build artifacts
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+
+# Experiments / local fixtures / profiler traces
+*.tpr
+*.trr
+*.xtc
+*.edr
+*.cpt
+*.log
+*.pt
+*.pth
+*.model
+*.bin
+*.npz
+*.nsys-rep
+*.sqlite
+*.qdrep
+out/
+tmp/
+.cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
