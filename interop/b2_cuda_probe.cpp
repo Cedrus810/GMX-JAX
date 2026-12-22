@@ -6,6 +6,9 @@
 // driver, or PJRT view API is unavailable.  The first version is synchronous
 // at the host boundary: PJRT completion is awaited before the CUDA accumulator
 // kernel is launched.  It does not claim asynchronous stream interoperability.
+// The producer -> PJRT edge is ordered on the device: the producer stream
+// records a CUDA event, and the stream obtained from the PJRT stream extension
+// waits on it before CreateViewOfDeviceBuffer appends its ready event.
 
 #include "pjrt_c_api.h"
 
@@ -31,6 +34,39 @@ namespace {
     value.struct_size = PJRT_##name##_Args_STRUCT_SIZE
 
 const PJRT_Api* g_api = nullptr;
+
+// Copied from XLA 571b44e57674194ab441648fa3feb3f43e43ef2a
+// xla/pjrt/c/pjrt_c_api_stream_extension.h (PJRT_API_STREAM_EXTENSION_VERSION 0).
+// The upstream header includes "xla/pjrt/c/pjrt_c_api.h", which does not match
+// the flat PJRT_INCLUDE_DIR layout used by run.sh.
+struct PJRT_Get_Stream_For_External_Ready_Events_Args {
+    size_t struct_size;
+    PJRT_Device* device;
+    intptr_t stream;  // out
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Get_Stream_For_External_Ready_Events_Args, stream);
+typedef PJRT_Error* PJRT_Get_Stream_For_External_Ready_Events(
+    PJRT_Get_Stream_For_External_Ready_Events_Args* args);
+struct PJRT_Wait_Until_Buffer_Ready_On_Stream_Args {
+    size_t struct_size;
+    intptr_t stream;
+    PJRT_Buffer* buffer;
+};
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_Wait_Until_Buffer_Ready_On_Stream_Args, buffer);
+typedef PJRT_Error* PJRT_Wait_Until_Buffer_Ready_On_Stream(
+    PJRT_Wait_Until_Buffer_Ready_On_Stream_Args* args);
+struct PJRT_Stream_Extension {
+    PJRT_Extension_Base base;
+    PJRT_Get_Stream_For_External_Ready_Events* get_stream;
+    PJRT_Wait_Until_Buffer_Ready_On_Stream* wait_stream;
+};
+
+const PJRT_Stream_Extension* stream_extension() {
+    for (auto* e = g_api->extension_start; e != nullptr; e = e->next)
+        if (e->type == PJRT_Extension_Type_Stream)
+            return reinterpret_cast<const PJRT_Stream_Extension*>(e);
+    return nullptr;
+}
 
 void destroy_error(PJRT_Error* error) noexcept {
     if (!error || !g_api || !g_api->PJRT_Error_Destroy) return;
@@ -134,6 +170,8 @@ struct Plugin {
 // be compiled on CPU-only machines.
 using CudaError = int;
 using CudaStream = void*;
+using CudaEvent = void*;
+constexpr unsigned kCudaEventDisableTiming = 2;
 constexpr CudaError kCudaSuccess = 0;
 
 constexpr int kDeviceToHost = 2;
@@ -150,6 +188,13 @@ struct Cuda {
     CudaError (*stream_create)(CudaStream*) = nullptr;
     CudaError (*stream_destroy)(CudaStream) = nullptr;
     CudaError (*stream_synchronize)(CudaStream) = nullptr;
+    CudaError (*stream_wait_event)(CudaStream, CudaEvent, unsigned) = nullptr;
+    CudaError (*event_create)(CudaEvent*, unsigned) = nullptr;
+    CudaError (*event_record)(CudaEvent, CudaStream) = nullptr;
+    CudaError (*event_destroy)(CudaEvent) = nullptr;
+    CudaError (*event_synchronize)(CudaEvent) = nullptr;
+    CudaError (*malloc_host)(void**, size_t) = nullptr;
+    CudaError (*free_host)(void*) = nullptr;
     const char* (*get_error_string)(CudaError) = nullptr;
 
     template <typename F>
@@ -177,6 +222,15 @@ struct Cuda {
         stream_destroy = symbol<CudaError (*)(CudaStream)>("cudaStreamDestroy");
         stream_synchronize = symbol<CudaError (*)(CudaStream)>(
             "cudaStreamSynchronize");
+        stream_wait_event = symbol<CudaError (*)(CudaStream, CudaEvent, unsigned)>(
+            "cudaStreamWaitEvent");
+        event_create = symbol<CudaError (*)(CudaEvent*, unsigned)>(
+            "cudaEventCreateWithFlags");
+        event_record = symbol<CudaError (*)(CudaEvent, CudaStream)>("cudaEventRecord");
+        event_destroy = symbol<CudaError (*)(CudaEvent)>("cudaEventDestroy");
+        event_synchronize = symbol<CudaError (*)(CudaEvent)>("cudaEventSynchronize");
+        malloc_host = symbol<CudaError (*)(void**, size_t)>("cudaMallocHost");
+        free_host = symbol<CudaError (*)(void*)>("cudaFreeHost");
         get_error_string = symbol<const char* (*)(CudaError)>(
             "cudaGetErrorString");
     }
@@ -341,21 +395,18 @@ struct BufferGuard {
     PJRT_Buffer* release() { auto* value = buffer; buffer = nullptr; return value; }
 };
 
-void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
-                     const std::string& module_text,
-                     const std::string& compile_options) {
-    PJRT_Program program{};
-    program.struct_size = PJRT_Program_STRUCT_SIZE;
-    program.code = const_cast<char*>(module_text.data());
-    program.code_size = module_text.size();
-    program.format = "mlir";
-    program.format_size = 4;
-    ARGS(Client_Compile, compile);
-    compile.client = plugin.client;
-    compile.program = &program;
-    compile.compile_options = compile_options.data();
-    compile.compile_options_size = compile_options.size();
-    check(g_api->PJRT_Client_Compile(&compile), "Client_Compile");
+// The executable is compiled and serialized by the B1 compile process.  This
+// run-side probe only deserializes it and never calls PJRT_Client_Compile.
+void load_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
+                  const std::string& serialized, bool async_mode) {
+    require(g_api->PJRT_Executable_DeserializeAndLoad != nullptr,
+            "plugin does not implement PJRT_Executable_DeserializeAndLoad");
+    ARGS(Executable_DeserializeAndLoad, deser);
+    deser.client = plugin.client;
+    deser.serialized_executable = serialized.data();
+    deser.serialized_executable_size = serialized.size();
+    check(g_api->PJRT_Executable_DeserializeAndLoad(&deser),
+          "Executable_DeserializeAndLoad");
 
     struct LoadedGuard {
         PJRT_LoadedExecutable* executable = nullptr;
@@ -365,7 +416,7 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
             destroy.executable = executable;
             (void)g_api->PJRT_LoadedExecutable_Destroy(&destroy);
         }
-    } loaded{compile.executable};
+    } loaded{deser.loaded_executable};
 
     ARGS(LoadedExecutable_GetExecutable,g);
     g.loaded_executable = loaded.executable;
@@ -391,6 +442,18 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
     CudaStream producer=nullptr, consumer=nullptr;
     cuda.call(cuda.stream_create(&producer),"producer stream");
     cuda.call(cuda.stream_create(&consumer),"consumer stream");
+    const auto* streams = stream_extension();
+    require(streams != nullptr && streams->get_stream != nullptr,
+            "plugin does not provide the PJRT stream extension");
+    PJRT_Get_Stream_For_External_Ready_Events_Args ready_args{};
+    ready_args.struct_size = PJRT_Get_Stream_For_External_Ready_Events_Args_STRUCT_SIZE;
+    ready_args.device = plugin.device;
+    check(streams->get_stream(&ready_args), "Get_Stream_For_External_Ready_Events");
+    require(ready_args.stream != 0, "PJRT returned no external-ready stream");
+    auto ready = reinterpret_cast<CudaStream>(ready_args.stream);
+    CudaEvent produced[2]{};
+    for (auto& event : produced)
+        cuda.call(cuda.event_create(&event, kCudaEventDisableTiming), "producer event");
     driver.open();
     CUmodule module=nullptr;
     driver.call(driver.module_load_data(&module,accumulator_ptx()),"load PTX");
@@ -417,12 +480,164 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
     layout.tiled.minor_to_major=minorToMajor;
     layout.tiled.minor_to_major_size=1;
     constexpr uint32_t steps=10000;
+    using Clock=std::chrono::steady_clock;
+    auto micros=[](Clock::time_point a, Clock::time_point b) {
+        return (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(b-a).count();
+    };
+    uint64_t host_waits=0;
+    int64_t host_wait_us=0;
+    const auto loop_start=Clock::now();
+    if(async_mode) {
+        // Every dependency inside a step is ordered on the device:
+        //   producer --event--> PJRT ready stream --CreateView--> Execute
+        //   output definition --wait_stream--> ready stream --event--> consumer
+        //   consumer(step-2) --event--> producer(step) before source[slot] is rewritten.
+        // The host blocks only when a slot is reused, on the consumer event of
+        // step-2, to verify the pinned result and drop the output reference.
+        require(streams->wait_stream != nullptr,
+                "plugin stream extension has no wait_stream");
+        struct Pending { PJRT_Buffer* output=nullptr; uint32_t step=0; bool used=false; };
+        Pending pending[2]{};
+        unsigned created[2]{};  // views created per slot, including the current step
+        float* host[2]{};
+        CudaEvent out_ready[2]{}, consumed[2]{};
+        for(int slot=0;slot<2;++slot) {
+            cuda.call(cuda.malloc_host(reinterpret_cast<void**>(&host[slot]),bytes),"pinned result");
+            cuda.call(cuda.event_create(&out_ready[slot],kCudaEventDisableTiming),"output event");
+            cuda.call(cuda.event_create(&consumed[slot],kCudaEventDisableTiming),"consumer event");
+        }
+        auto drop_output=[&](Pending& p) {
+            // Destruction is reverse order: drop the external reference, then the handle.
+            BufferGuard buffer{p.output};
+            ExternalRefGuard ref{p.output};
+            p.output=nullptr;
+            p.used=false;
+        };
+        auto retire=[&](int slot) {
+            auto& p=pending[slot];
+            if(!p.used) return;
+            const auto t0=Clock::now();
+            const auto status=cuda.event_synchronize(consumed[slot]);
+            host_wait_us+=micros(t0,Clock::now());
+            ++host_waits;
+            if(status!=kCudaSuccess) { drop_output(p); cuda.call(status,"consumer completion"); }
+            const uint32_t done=p.step;
+            drop_output(p);
+            for(unsigned i=0;i<8;++i)
+                if(host[slot][i]!=2.f*(done*8+i+1))
+                    throw std::runtime_error("stale or incorrect result at step "+std::to_string(done));
+            auto deadline=Clock::now()+std::chrono::seconds(5);
+            const unsigned expected=done/2+1;
+            while(released[slot].load(std::memory_order_acquire)<expected) {
+                require(Clock::now()<deadline,"view release timed out");
+                std::this_thread::yield();
+            }
+            // The current step's view of this slot may already be released.
+            require(released[slot].load()<=created[slot],"duplicate release");
+        };
+        try {
+            for(uint32_t step=0;step<steps;++step) {
+                const auto slot=step%2;
+                random=1664525u*random+1013904223u;
+                uint32_t delay=random%10000;
+                void* args[]={&source[slot],&step,&delay};
+                if(pending[slot].used)
+                    cuda.call(cuda.stream_wait_event(producer,consumed[slot],0),"producer waits consumer");
+                driver.call(driver.launch_kernel(write,1,1,1,8,1,1,0,producer,args,nullptr),"produce");
+                cuda.call(cuda.event_record(produced[slot],producer),"record produce");
+                cuda.call(cuda.stream_wait_event(ready,produced[slot],0),"PJRT waits produce");
+                PJRT_Buffer* output=nullptr;
+                {
+                    ARGS(Client_CreateViewOfDeviceBuffer, view);
+                    view.client=plugin.client;
+                    view.device=plugin.device;
+                    view.device_buffer_ptr=source[slot];
+                    view.dims=shape;
+                    view.num_dims=1;
+                    view.layout=&layout;
+                    view.element_type=PJRT_Buffer_Type_F32;
+                    view.stream=ready_args.stream;
+                    view.on_delete_callback=on_delete;
+                    view.on_delete_callback_arg=&released[slot];
+                    check(g_api->PJRT_Client_CreateViewOfDeviceBuffer(&view),"CreateViewOfDeviceBuffer");
+                    ++created[slot];
+                    // Dropping the view handle is safe: PJRT keeps it until execution
+                    // finishes and then calls on_delete.
+                    BufferGuard input{view.buffer};
+                    PJRT_Buffer* input_list[] = {input.buffer};
+                    PJRT_Buffer** input_lists = input_list;
+                    PJRT_Buffer** output_list = &output;
+                    int64_t non_donatable[] = {0};
+                    PJRT_ExecuteOptions options{};
+                    options.struct_size = PJRT_ExecuteOptions_STRUCT_SIZE;
+                    options.non_donatable_input_indices = non_donatable;
+                    options.num_non_donatable_input_indices = 1;
+                    ARGS(LoadedExecutable_Execute, execute);
+                    execute.executable = loaded.executable;
+                    execute.options = &options;
+                    execute.argument_lists = &input_lists;
+                    execute.output_lists = &output_list;
+                    execute.num_devices = 1;
+                    execute.num_args = 1;
+                    check(g_api->PJRT_LoadedExecutable_Execute(&execute),"LoadedExecutable_Execute");
+                    require(output != nullptr, "PJRT returned no output buffer");
+                }
+                BufferGuard output_guard{output};
+                ARGS(Buffer_IncreaseExternalReferenceCount, output_ref);
+                output_ref.buffer = output;
+                check(g_api->PJRT_Buffer_IncreaseExternalReferenceCount(&output_ref),
+                      "Buffer_IncreaseExternalReferenceCount(output)");
+                ExternalRefGuard output_ref_guard{output};
+                ARGS(Buffer_OpaqueDeviceMemoryDataPointer, pointer);
+                pointer.buffer = output;
+                check(g_api->PJRT_Buffer_OpaqueDeviceMemoryDataPointer(&pointer),
+                      "Buffer_OpaqueDeviceMemoryDataPointer(output)");
+                require(pointer.device_memory_ptr != nullptr,
+                        "PJRT output has no opaque CUDA device pointer");
+                PJRT_Wait_Until_Buffer_Ready_On_Stream_Args wait{};
+                wait.struct_size = PJRT_Wait_Until_Buffer_Ready_On_Stream_Args_STRUCT_SIZE;
+                wait.stream = ready_args.stream;
+                wait.buffer = output;
+                check(streams->wait_stream(&wait), "Wait_Until_Buffer_Ready_On_Stream");
+                cuda.call(cuda.event_record(out_ready[slot],ready),"record output ready");
+                cuda.call(cuda.stream_wait_event(consumer,out_ready[slot],0),"consumer waits output");
+                // Host verification of step-2 must finish before host[slot] is overwritten.
+                retire(slot);
+                auto* output_ptr = pointer.device_memory_ptr;
+                uint32_t n=8;
+                void* params[]={&sum[slot],&output_ptr,&n};
+                cuda.call(cuda.memset_async(sum[slot],0,bytes,consumer),"clear sum");
+                for(int k=0;k<2;++k)
+                    driver.call(driver.launch_kernel(add,1,1,1,32,1,1,0,consumer,params,nullptr),"accum");
+                cuda.call(cuda.memcpy_async(host[slot],sum[slot],bytes,kDeviceToHost,consumer),"verify D2H");
+                cuda.call(cuda.event_record(consumed[slot],consumer),"record consumer");
+                // Ownership of the buffer handle and the external reference moves to pending.
+                output_ref_guard.buffer=nullptr;
+                output_guard.buffer=nullptr;
+                pending[slot]={output,step,true};
+                if(step==999) cuda.call(cuda.mem_info(&free_warm,&total),"memory sample");
+            }
+            for(int slot=0;slot<2;++slot) retire((int)((steps+slot)%2));
+        } catch (...) {
+            (void)cuda.stream_synchronize(consumer);
+            (void)cuda.stream_synchronize(producer);
+            for(auto& p:pending) if(p.used) drop_output(p);
+            throw;
+        }
+        for(int slot=0;slot<2;++slot) {
+            cuda.call(cuda.free_host(host[slot]),"free pinned result");
+            cuda.call(cuda.event_destroy(out_ready[slot]),"release output event");
+            cuda.call(cuda.event_destroy(consumed[slot]),"release consumer event");
+        }
+    } else
     for(uint32_t step=0;step<steps;++step) {
         const auto slot=step%2;
         random=1664525u*random+1013904223u;
         uint32_t delay=random%10000;
         void* args[]={&source[slot],&step,&delay};
         driver.call(driver.launch_kernel(write,1,1,1,8,1,1,0,producer,args,nullptr),"produce");
+        cuda.call(cuda.event_record(produced[slot],producer),"record produce");
+        cuda.call(cuda.stream_wait_event(ready,produced[slot],0),"PJRT waits produce");
         cuda.call(cuda.memset_async(sum[slot],0,bytes,consumer),"clear sum");
         {
             ARGS(Client_CreateViewOfDeviceBuffer, view);
@@ -433,7 +648,7 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
             view.num_dims=1;
             view.layout=&layout;
             view.element_type=PJRT_Buffer_Type_F32;
-            view.stream=reinterpret_cast<intptr_t>(producer);
+            view.stream=ready_args.stream;
             view.on_delete_callback=on_delete;
             view.on_delete_callback_arg=&released[slot];
             check(g_api->PJRT_Client_CreateViewOfDeviceBuffer(&view),"CreateViewOfDeviceBuffer");
@@ -505,26 +720,34 @@ void compile_and_run(Plugin& plugin, Cuda& cuda, Driver& driver,
     }
     cuda.call(cuda.mem_info(&free_end,&total),"memory sample");
     cuda.call(cuda.stream_synchronize(producer),"producer completion");
+    const auto loop_us=micros(loop_start,Clock::now());
     for(int slot=0;slot<2;++slot) {
         cuda.call(cuda.free(source[slot]),"free source");
         cuda.call(cuda.free(sum[slot]),"free sum");
     }
     driver.call(driver.module_unload(module),"release PTX");
+    for (auto event : produced) cuda.call(cuda.event_destroy(event),"release producer event");
     cuda.call(cuda.stream_destroy(consumer),"release consumer");
     cuda.call(cuda.stream_destroy(producer),"release producer");
-    std::cout<<"PASS synchronous steps="<<steps<<" slots=2 release_callbacks="
+    std::cout<<"PASS "<<(async_mode?"async":"synchronous")<<" steps="<<steps
+             <<" slots=2 release_callbacks="
              <<released[0].load()+released[1].load()<<" validation_d2h_bytes="<<steps*bytes
-             <<" device_used_delta_bytes="<<(int64_t(free_warm)-int64_t(free_end))<<"\n";
+             <<" device_used_delta_bytes="<<(int64_t(free_warm)-int64_t(free_end))
+             <<" loop_us="<<loop_us;
+    if(async_mode)
+        std::cout<<" host_waits="<<host_waits<<" host_wait_us="<<host_wait_us;
+    std::cout<<"\n";
 }
 } // namespace
 
 int main(int argc,char** argv) try {
-    require(argc==5,"usage: b2_cuda_probe PLUGIN cuda module.mlir options.pb");
+    require(argc==4 || (argc==5 && std::strcmp(argv[4],"async")==0),
+            "usage: b2_cuda_probe PLUGIN cuda executable.bin [async]");
     Plugin plugin;
     plugin.open(argv[1],argv[2]);
     Cuda cuda;
     Driver driver;
-    compile_and_run(plugin,cuda,driver,read_file(argv[3]),read_file(argv[4]));
+    load_and_run(plugin,cuda,driver,read_file(argv[3]),argc==5);
     return 0;
 } catch (const std::exception& error) {
     std::cerr<<"B2_FAIL "<<error.what()<<"\n";

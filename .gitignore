@@ -40,6 +40,7 @@ dist/
 *.sqlite
 *.qdrep
 out/
+.deps/
 tmp/
 .cache/
 
@@ -49,3 +50,10 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Local notes and experiment outputs
+/.compact_summaries/
+/.commit_drafts/
+/experiments/
+/STATE.md
+/docs/START.md

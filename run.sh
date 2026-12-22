@@ -52,7 +52,7 @@ elif [[ $target == cpu ]]; then
     plugin="$out/.plugin/pjrt_c_api_cpu_v0.117.2_plugin.so"
     if [[ ! -s $plugin ]]; then
         fetch https://github.com/gomlx/pjrt-cpu-binaries/releases/download/v0.117.2/pjrt_cpu_linux_amd64.tar.gz .plugin/cpu.tgz 5adfe595a99e9f32e6395340b9616e5e7d477aea8dd5bd0155ea8d1ce0d01e4a
-        tar -xzf .plugin/cpu.tgz -C "$work" "$(basename "$plugin")"
+        tar -xzOf .plugin/cpu.tgz "$(basename "$plugin")" > "$work/$(basename "$plugin")"
         mv "$work/$(basename "$plugin")" "$plugin"
     fi
     echo "6c6304ff8005fe24e591b75008c65a01337e122e7b41eb18bb4bef93c96c4936  $plugin" | sha256sum -c -
@@ -144,13 +144,14 @@ fi
 if [[ ${INTEROP:-0} == 1 ]]; then
     stage=B2
     probe="$work/build/interop/b2_cuda_probe"
-    args=("$plugin" cuda "$root/interop/sample.mlir" "$root/interop/sample.options.pb")
+    args=("$plugin" cuda "$work/add.bin")
     if [[ $target == cpu ]]; then
         if "$probe" "${args[@]}" >cpu-negative.log 2>&1; then die "CPU accepted as CUDA"; fi
         grep -q 'PJRT target mismatch' cpu-negative.log
         echo "PASS CPU plugin rejected as CUDA target"
     else
         NNPOT_CUDART=libcudart.so.${mode#cuda} "$probe" "${args[@]}"
+        NNPOT_CUDART=libcudart.so.${mode#cuda} "$probe" "${args[@]}" async
     fi
 fi
 echo "PASS experiment target=$target log=$work/run.log"
