@@ -13,6 +13,10 @@ else()
     set_target_properties(nnpot_replay PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
     target_include_directories(nnpot_replay PRIVATE src)
     target_link_libraries(nnpot_replay PRIVATE gmx_nnpot_aot_runtime m)
+    add_executable(nnpot_gpu_replay ../tests/cross_version/gpu_replay.cpp)
+    set_target_properties(nnpot_gpu_replay PROPERTIES BUILD_RPATH_USE_ORIGIN ON)
+    target_include_directories(nnpot_gpu_replay PRIVATE src)
+    target_link_libraries(nnpot_gpu_replay PRIVATE gmx_nnpot_aot_runtime ${CMAKE_DL_LIBS})
 endif()
 target_include_directories(gmx_nnpot_aot_runtime PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

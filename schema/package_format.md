@@ -1,6 +1,6 @@
-# AOT 二进制模型包格式草案（冻结于 B1 通过后）
+# AOT 二进制模型包格式草案（未冻结、未实现）
 
-> 注意：按施工计划，在 B1（跨进程 `Executable_Serialize` → `Executable_DeserializeAndLoad`）于真实 GPU 插件上验证通过前，本格式保持草案状态，不写入 GROMACS TPR 生产代码。
+> 状态（2026-12-22）：B1 已在 RTX 2080 Ti 上通过，但下面的 `GMXJXAOT` 格式还没有实现。C1–C3 嵌进 TPR 的是 P0 实验包（magic 为 `GMXPAIR1`、`GMXH2O01` 或 fp32 的 `GMXH2F32`、`GMXMLF32`，布局见 `runtime/src/pjrt_internal.hpp`），通过 KVT 二进制值携带。
 
 ## 逻辑区段（对应设计稿 C2）
 

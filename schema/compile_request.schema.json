@@ -33,6 +33,18 @@
     "pbc": { "type": "string", "enum": ["xyz", "none"] },
     "cutoff_nm": { "type": "number", "exclusiveMinimum": 0 },
     "edge_capacity": { "type": "integer", "minimum": 1 },
+    "model_edge_capacity": {
+      "type": "integer", "minimum": 1,
+      "description": "Optional, GPU path: edges within cutoff_nm that reach the model; the program selects them from edge_capacity candidates every step."
+    },
+    "max_neighbors_per_atom": {
+      "type": "integer", "minimum": 1,
+      "description": "Optional, GPU path, importer mace: edges within cutoff_nm reserved for each atom. Without it the exporter derives a value from model_edge_capacity."
+    },
+    "list_range_nm": {
+      "type": "number", "exclusiveMinimum": 0,
+      "description": "Optional, GPU path: range of the candidate edges, used for the reference frames."
+    },
     "precision": { "type": "string", "enum": ["fp32", "fp64"] },
     "requested_outputs": {
       "type": "array",

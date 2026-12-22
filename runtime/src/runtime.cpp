@@ -1,5 +1,6 @@
 #include "nnpot.h"
 #include "pjrt_internal.hpp"
+#include "gpu_model.hpp"
 template<class F> nnpot_status protect(F f) noexcept {
     last[0] = 0;
     try { f(); return NNPOT_OK; }
@@ -37,14 +38,8 @@ nnpot_status nnpot_load(const nnpot_config* c,nnpot_handle** out) {
         require(out,"null handle output");
         *out=nullptr;
         require(c && c->size>=sizeof *c && c->abi==NNPOT_ABI,"wrong config ABI");
-        Header h{};
-        require(c->package && c->bytes>=sizeof h+32,"truncated package");
-        memcpy(&h,c->package,sizeof h);
-        validate(h);
-        require(c->bytes==sizeof h+h.payload+32,"package length mismatch");
-        auto hash=sha(c->package,c->bytes-32);
-        require(!memcmp(hash.data(),static_cast<const char*>(c->package)+c->bytes-32,32),
-                "package digest mismatch");
+        const Header h=openPackage(c->package,c->bytes);
+        require(!single(h),"fp32 package needs the device path");
         *out=new nnpot_handle(*c,h);
     });
 }
@@ -159,9 +154,12 @@ nnpot_status nnpot_enqueue(nnpot_handle* p,const nnpot_output* out) {
 // The public API keeps the deserialized executable alive for outstanding bindings.
 struct gmx_nnpot_aot_handle {
     std::shared_ptr<nnpot_handle> model;
+    std::shared_ptr<GpuModel> gpu;  // set instead of model for fp32 packages
 };
 struct gmx_nnpot_aot_binding {
     std::shared_ptr<nnpot_handle> model;
+    std::shared_ptr<GpuModel> gpu;
+    void* stream{};
 };
 namespace {
 using Status = gmx_nnpot_aot_status_t;
@@ -185,6 +183,22 @@ template<typename T> T* tensor(const Tensor& t, gmx_nnpot_aot_dtype_t type,
             "expected contiguous tensor");
     return static_cast<T*>(t.data);
 }
+// Status for the load error described by last_error().
+Status loadFailure(bool runtime) {
+    if (std::strstr(last,"device mismatch") || std::strstr(last,"target mismatch"))
+        return GMX_NNPOT_AOT_ERR_DEVICE_MISMATCH;
+    return runtime || std::strstr(last,"plugin") ? GMX_NNPOT_AOT_ERR_PLUGIN_LOAD : GMX_NNPOT_AOT_ERR_PACKAGE_CORRUPT;
+}
+// Run f on the device path and translate exceptions.
+template<class F> Status onDevice(gmx_nnpot_aot_binding* binding,F f) noexcept {
+    last[0]=0;
+    if (!binding || !binding->gpu)
+        return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"needs a binding of an fp32 package");
+    try { f(*binding->gpu); return GMX_NNPOT_AOT_OK; }
+    catch (const CapacityError& e) { return fail(GMX_NNPOT_AOT_ERR_CAPACITY_EXCEEDED,e.what()); }
+    catch (const std::invalid_argument& e) { return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,e.what()); }
+    catch (const std::exception& e) { return fail(GMX_NNPOT_AOT_ERR_EXECUTION_FAILED,e.what()); }
+}
 }
 const char* gmx_nnpot_aot_last_error() { return last; }
 void gmx_nnpot_aot_release(gmx_nnpot_aot_handle_t* h) { delete h; }
@@ -200,19 +214,26 @@ Status gmx_nnpot_aot_load(const gmx_nnpot_aot_load_args_t* a) try {
         return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"use -1 for CPU or 0 for CUDA");
     if (!a->pjrt_plugin_path || a->pjrt_plugin_path[0]!='/' || !a->package_bytes)
         return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"absolute plugin and package required");
+    try {
+        if (single(readHeader(a->package_bytes,a->package_size))) {
+            if (a->device_ordinal!=0)
+                return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"fp32 package requires the CUDA device");
+            const Header h=openPackage(a->package_bytes,a->package_size);
+            *a->out_handle=new gmx_nnpot_aot_handle{
+                nullptr,std::make_shared<GpuModel>(a->pjrt_plugin_path,static_cast<const char*>(a->package_bytes),h)};
+            return GMX_NNPOT_AOT_OK;
+        }
+    } catch (const std::exception& e) {
+        fail(GMX_NNPOT_AOT_OK,e.what());
+        return loadFailure(!dynamic_cast<const std::invalid_argument*>(&e));
+    }
     nnpot_config cfg{sizeof cfg,NNPOT_ABI,a->pjrt_plugin_path,
                      a->device_ordinal==-1?"cpu":"cuda",a->package_bytes,a->package_size};
     nnpot_handle* raw=nullptr;
     auto status=nnpot_load(&cfg,&raw);
-    if(status!=NNPOT_OK) {
-        if (std::strstr(last,"device mismatch") || std::strstr(last,"target mismatch"))
-            return GMX_NNPOT_AOT_ERR_DEVICE_MISMATCH;
-        if (std::strstr(last,"plugin") || status==NNPOT_RUNTIME)
-            return GMX_NNPOT_AOT_ERR_PLUGIN_LOAD;
-        return GMX_NNPOT_AOT_ERR_PACKAGE_CORRUPT;
-    }
+    if(status!=NNPOT_OK) return loadFailure(status==NNPOT_RUNTIME);
     std::shared_ptr<nnpot_handle> model(raw,nnpot_release);
-    *a->out_handle=new gmx_nnpot_aot_handle{std::move(model)};
+    *a->out_handle=new gmx_nnpot_aot_handle{std::move(model),nullptr};
     return GMX_NNPOT_AOT_OK;
 } catch (...) { return fail(GMX_NNPOT_AOT_ERR_EXECUTION_FAILED,"load failed"); }
 
@@ -222,6 +243,16 @@ Status gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* a) try {
         return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"invalid bind args");
     *a->out_binding=nullptr;
     if(!a->handle) return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"missing handle");
+    if(a->handle->gpu) {
+        const auto& g=a->handle->gpu->h;
+        if(!a->cuda_stream) return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"device path needs a CUDA stream");
+        if(a->edge_capacity>g.capacity)
+            return fail(GMX_NNPOT_AOT_ERR_CAPACITY_EXCEEDED,"capacity exceeds package");
+        if(a->num_atoms!=g.atoms || a->edge_capacity!=g.capacity || (a->requested_outputs & ~7u))
+            return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"package shape or outputs mismatch");
+        *a->out_binding=new gmx_nnpot_aot_binding{nullptr,a->handle->gpu,a->cuda_stream};
+        return GMX_NNPOT_AOT_OK;
+    }
     if(a->cuda_stream) return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"host reference only");
     const auto& h=a->handle->model->h;
     if(a->edge_capacity>h.capacity)
@@ -229,15 +260,16 @@ Status gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* a) try {
     if(a->num_atoms!=h.atoms || a->edge_capacity!=h.capacity ||
        a->requested_outputs!=(h.strain?7u:3u))
         return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"package shape or outputs mismatch");
-    *a->out_binding=new gmx_nnpot_aot_binding{a->handle->model};
+    *a->out_binding=new gmx_nnpot_aot_binding{a->handle->model,nullptr,nullptr};
     return GMX_NNPOT_AOT_OK;
 } catch (...) { return fail(GMX_NNPOT_AOT_ERR_EXECUTION_FAILED,"bind failed"); }
 
 Status gmx_nnpot_aot_enqueue(const gmx_nnpot_aot_enqueue_args_t* a) try {
     if (!a || a->struct_size<sizeof *a || !a->binding)
         return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,"invalid enqueue args");
+    if(a->binding->gpu) return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"use set_graph and launch for fp32 packages");
     if(a->wait_event || a->signal_event)
-        return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"event support pending B2");
+        return fail(GMX_NNPOT_AOT_ERR_UNSUPPORTED_TARGET,"the host path has no event support");
     auto* model=a->binding->model.get();
     const auto n=model->h.atoms, c=model->h.capacity;
     auto x=tensor<double>(a->positions,GMX_NNPOT_AOT_DTYPE_F64,n,3);
@@ -266,3 +298,26 @@ Status gmx_nnpot_aot_enqueue(const gmx_nnpot_aot_enqueue_args_t* a) try {
 } catch (const std::invalid_argument& e) {
     return fail(GMX_NNPOT_AOT_ERR_INVALID_ARGUMENT,e.what());
 } catch (...) { return fail(GMX_NNPOT_AOT_ERR_EXECUTION_FAILED,"enqueue failed"); }
+
+Status gmx_nnpot_aot_package_info(const void* bytes,size_t size,gmx_nnpot_aot_package_info_t* info) try {
+    require(info && info->struct_size>=sizeof *info,"invalid package info");
+    const Header h=readHeader(bytes,size);
+    info->precision=single(h)?GMX_NNPOT_AOT_DTYPE_F32:GMX_NNPOT_AOT_DTYPE_F64;
+    info->num_atoms=h.atoms;
+    info->edge_capacity=h.capacity;
+    return GMX_NNPOT_AOT_OK;
+} catch (const std::exception& e) { return fail(GMX_NNPOT_AOT_ERR_PACKAGE_CORRUPT,e.what()); }
+
+Status gmx_nnpot_aot_set_graph(gmx_nnpot_aot_binding_t* binding,const gmx_nnpot_aot_graph_t* g) {
+    return onDevice(binding,[&](GpuModel& model) {
+        require(g && g->struct_size>=sizeof *g && (!g->num_edges || (g->src && g->dst && g->shifts)),"invalid graph");
+        model.setGraph(g->num_edges,g->src,g->dst,g->shifts);
+    });
+}
+Status gmx_nnpot_aot_launch(gmx_nnpot_aot_binding_t* binding,const gmx_nnpot_aot_step_t* s) {
+    return onDevice(binding,[&](GpuModel& model) {
+        require(s && s->struct_size>=sizeof *s && s->positions && s->box && s->forces,"invalid step");
+        model.setBox(s->box);
+        model.launch(*s,binding->stream);
+    });
+}

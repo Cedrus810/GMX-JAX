@@ -14,17 +14,34 @@ INTEROP=1 bash experiment.sh cuda12
 INTEROP=1 bash experiment.sh cuda13
 ```
 
-默认在 out/ 下缓存插件和保存每次运行的独立目录。设置 `GMX_JAX_OUT=/absolute/path` 可把所有构建和结果放在仓库外。成功需退出码 0 且运行目录存在 EXPERIMENT_PASS。详见 [运行与复验](docs/START.md)。
+默认在 out/ 下缓存插件和保存每次运行的独立目录。设置 `GMX_JAX_OUT=/absolute/path` 可把所有构建和结果放在仓库外。成功需退出码 0 且运行目录存在 EXPERIMENT_PASS。
 
-[公开 C ABI](runtime/include/gmx_nnpot_aot.h) 已有同步主机实现。当前 MP-small 为三原子 O–H–H 固定图。GPU 冷加载、显存互操作和正式 TPR/mdrun 集成仍待实机验收。
+[公开 C ABI](runtime/include/gmx_nnpot_aot.h) 0.2 有主机（fp64，调试用）和 GPU（fp32）两条路径。P0 流程里的 MP-small 是三原子 O–H–H 固定图。B1 冷加载、B2 同步版和异步版已在 RTX 2080 Ti（CUDA 13）通过。设计稿指定的 4090/3090 验收仍待实机验收。GROMACS 2026.4 内的 C1–C3 主机参考路径已打通：grompp 编译并嵌入单文件 TPR，mdrun 冷加载、不编译。C1–C3 是没有 GPU 时写的 fp64 CPU 调试路径。生产路径是端到端 fp32 的 GPU 路径：grompp 按体系现场导出和编译，普通步坐标和力都留在显存。MACE MP-small 水盒子已在 2080 Ti 和 5090 上跑通，最大 5184 原子。
+
+## 当前性能（2026-12-22）
+
+MACE MP-small，fp32，dt 0.5 fs。倍数按只算模型的时间比。
+
+| 原子数（水盒子） | RTX 2080 Ti，mdrun | RTX 5090，mdrun | RTX 5090，ns/天 | 比标准 Torch MACE 快（5090） | 比 cuequivariance 加速版快（5090） |
+|---|---|---|---|---|---|
+| 648 | 7.4 ms/步 | 2.04 ms/步 | 21.2 | 8.4 倍 | 3.7 倍 |
+| 1296 | 14–16 ms/步 | 3.74 ms/步 | 11.5 | 8.9 倍 | 2.0 倍 |
+| 5184 | 没测（只算模型 50.4 ms） | 14.08 ms/步 | 3.1 | 9.8 倍 | 1.6 倍 |
 
 ## 已验证范围
 
-| 验证项 | WSL CPU 结果 |
+| 验证项 | 结果（未注明的为 WSL CPU） |
 |---|---|
 | [Torch 与 JAX 对照](tests/cross_version/prepared/parity.json) | MP-small 固定水分子，100 帧通过 |
 | [桌面仓库原生回放](docs/evidence/desktop-cpu.log) | 232 次双体势和 100 帧 MP-small 通过。独立加法探针冷加载时记录到 0 次编译调用 |
 | [宿主接口](adapters/common/gmx_bridge.hpp) | 2026.4 和 2027-beta 的单、双精度测试均通过。最大力误差分别为 0.03963 和 0.000499 kJ/mol/nm |
+| RTX 2080 Ti，CUDA 13（2026-12-21） | `INTEROP=1 bash experiment.sh cuda13` 通过：B1 compile_calls=0，双体势与 MP-small 回放和四组宿主检查的数值与 CPU 相同，B2 同步版和异步版各 10000 步通过，异步版主线程每步无阻塞（Nsight Systems 核对） |
+| GROMACS 2026.4 fork 内 AOT（C1–C3，2026-12-21） | grompp 编译并嵌包，mdrun 冷加载；MP-small 水分子 rerun 100 帧与 Torch 相比，GROMACS 双精度 max\|ΔF\| 8.9e-4 kJ/mol/nm，GROMACS 混合精度 0.040（模型程序均为 fp64）；NVE 2000 步能量守恒；CPU 和 CUDA 目标都通过，两者力差 1.2e-11 |
+| GPU fp32 路径，mdrun 内（2026-12-22，2080 Ti） | 2000 步轨迹与 CPU 双精度逐帧对力，相对 L2 最大 8.6e-4；20000 步 NVE 总能量斜率 -0.001 kJ/mol/ps |
+| MACE MP-small 216 个水，mdrun 内（2026-12-22，2080 Ti） | NVT、NVE 各 2 ps，42 帧对 Torch fp64，力相对 L2 最大 2.4e-5；NVE 总能量斜率 0.44 ± 0.33 kJ/mol/ps。RTX 5090 上同样通过。提速后的版本另跑了 5 ps NVE，漂移来自 0.5 fs 步长，减半后降到约 1/6 |
+| 对比 GROMACS 自带 Torch 接口（2026-12-22，2080 Ti，MP-small，fp32） | mdrun 整步：648 原子 64.4 → 7.4 ms/步，1296 原子 125.7 → 14–16 ms/步，约 8 倍；力的误差相当 |
+| 对比 cuequivariance 加速的 Torch MACE（2026-12-22，只算模型） | 648、1296、5184 原子：2080 Ti 上快约 6.5、3.7、1.6 倍，RTX 5090 上快 3.7、2.0、1.6 倍 |
+| RTX 5090（fulda，2026-12-22） | grompp、mdrun、对力、NVE 全流程通过；修复了 TF32 造成的精度损失 |
 | [GROMACS 2026.4 原版单元测试](docs/evidence/ctest26.log) | NNPotAppliedForcesUnitTest 通过，1/1。该测试使用上游 Torch 后端，不覆盖 JAX 在 mdrun 内的执行 |
 
 ## 仓库与分支拓扑
@@ -46,7 +63,6 @@ GMX-JAX/
 ├── run.sh                           # 构建、冷加载、回放及宿主检查
 ├── CMakeLists.txt                   # 顶层 CMake 入口（纯 C/C++ 核心与探针）
 ├── docs/
-│   ├── START.md                     # 环境、复验和限制
 │   ├── evidence/                    # CPU 回放与上游 CTest 日志
 │   └── GMX-NNPot-JAX_Construction_Plan.md
 ├── schema/                          # CompileRequest、model_spec 与二进制包格式定义
@@ -55,6 +71,9 @@ GMX-JAX/
 │   └── src/
 ├── compiler/                        # Python 端导入器、JAX lowering、参考夹具
 │   ├── pyproject.toml
+│   ├── aot_compile.py               # grompp 调用的编译驱动（编译、打包、冷加载自检）
+│   ├── export_gpu.py                # 按原子列表和边容量导出（GPU 路径）
+│   ├── ir_f32.py                    # f64 IR 转 fp32
 │   ├── pack.cpp                     # 目标设备离线打包器
 │   ├── mace/                        # 真实模型转换与保真检查
 │   ├── pair/                        # 双体势生成与数值测试
@@ -68,15 +87,25 @@ GMX-JAX/
 │   └── gmx2027/                     # 2027-beta 头文件和适配说明
 ├── tests/
 │   └── cross_version/               # 跨版本数值对拍、解析势参考帧与边界用例
-└── benchmarks/                      # 吞吐、驻留、回本步数基准脚本
+├── benchmarks/                      # 吞吐、驻留、回本步数的必报指标清单（脚本待补）
+├── experiments/                     # 本地实验目录（不入库）
+└── out/                             # 插件缓存和每次运行的目录（不入库）
 ```
 
-## 当前施工阶段（P0）
+## 当前施工阶段（2026-12-22）
 
-在修改 GROMACS 宿主前，先完成三个独立 P0 停止条件：
-- **A1 模型保真**：解析双体势 + 真实 MACE checkpoint 在 Torch / JAX 同图与跨盒建图下的能量、力、应变导数对齐。
-- **B1 跨进程 AOT**：`interop/b1_aot_probe.cpp` 验证 `Client_Compile → Executable_Serialize` 与脱离 Python/缓存的冷加载 `Executable_DeserializeAndLoad → Execute`。
-- **B2 显存互操作**：`interop/b2_cuda_probe.cpp` 验证 `CUDA 写入 → PJRT 借用视图（禁用 donation） → CUDA 设备端累加`。
+工单编号见设计稿。
+
+| 工单 | 状态 | 说明 |
+|---|---|---|
+| A1 模型保真 | fp64、fp32 通过 | 双体势；MP-small O–H–H 100 帧 |
+| B1 跨进程 AOT | 2080 Ti 通过 | 4090/3090 未测 |
+| B2 显存互操作 | 2080 Ti 通过 | 同步版和异步版。探针是玩具程序，未接模型 |
+| C1–C3 TPR 与主机参考路径 | 2026.4 通过 | 模型程序为 fp64；代码在 fork 分支 feature/nnpot-jax-2026 |
+| D1–D3 常驻路径 | 跑通 | fp32，普通步无主机往返；MACE MP-small 水盒子跑通，最大 5184 原子。截断裁剪在显存里做。候选对仍由主机搜索 |
+| E1–E3 发布验收 | 未开始 | |
+| 2027 适配 | 仅宿主接口测试 | mdrun 内未接入 |
+| F 系列 | 未开始 | |
 
 ## 在 Linux 上构建探针（示例）
 

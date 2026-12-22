@@ -17,3 +17,15 @@
 - `src/gromacs/applied_forces/nnpot/torchmodel.cpp` (L409–492)
 - `src/gromacs/mdlib/sim_util.cpp` (L1196–1288, L1542–1545)
 - `src/gromacs/fileio/tpxio.cpp` (L2995–3051)
+
+## 已实现（C1–C3 主机参考路径，2026-12-21，fork 分支 feature/nnpot-jax-2026）
+
+- `cmake/gmxManageNNPot.cmake`、`src/config.h.cmakein`：GMX_NNPOT_AOT 开关，独立于 Torch。
+- `serialization/keyvaluetreeserializer.cpp`、`utility/any.cpp`、`utility/keyvaluetree.cpp`：KVT 二进制值类型 'x'。
+- `applied_forces/nnpot/nnpotoptions.{h,cpp}`：新增 mdp 选项，grompp 调用 compiler/aot_compile.py 并嵌包，mdrun 读取包。
+- `applied_forces/nnpot/nnpot.cpp`：配对列表范围、通知订阅和 provider 选择。
+- `applied_forces/nnpot/nnpotaotprovider.{h,cpp}`：AOT 力提供者，复用 ../common/gmx_bridge.hpp。
+- GPU fp32（2026-12-22）：`applied_forces/nnpot/nnpotaotgpuprovider.{h,cpp}`、`mdtypes/ideviceforceprovider.h`（新增），`mdtypes/iforceprovider.{h,cpp}`、`mdlib/sim_util.cpp`、`mdlib/forcerec.cpp`、`mdrun/runner.cpp`、`mdrun/md.cpp`、`mdrunutility/plainpairlistranges.{h,cpp}`、`cmake/gmxManageCuda.cmake`（修改）。
+- 规模与电荷修复（2026-12-22）：`nbnxm/{gridset.h,pairsearch.h,nbnxm.h,pairlist.cpp}`、`nbnxm/tests/plainpairlist.cpp`、`topology/{mtop_util.cpp,embedded_system_preprocessing.*}`、`api/legacy/include/gromacs/topology/topology.h`、`mdrun/tpi.cpp`、`nnpotoptions.cpp`。
+- 接口整理（2026-12-22）：`nnpotaotpaths.h`（新增，路径默认值）、`src/config.h.cmakein`、`cmake/gmxManageNNPot.cmake`、`mdrunutility/mdmodulesnotifiers.h`、`gmxpreprocess/grompp.cpp`、`mdrun/runner.cpp`。
+- MACE 提速与构建修复（2026-12-22）：grompp 统计单原子最多邻居数并写入请求（`nnpotoptions.{h,cpp}`）；关掉 GMX_NNPOT_AOT 时也能链接，自带 Torch 接口的构建可用（`nnpot.cpp`）；能量非有限时的报错说明（`nnpotaotgpuprovider.cpp`）。

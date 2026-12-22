@@ -101,8 +101,15 @@ struct Session {
     PJRT_Device* device{};
     std::string kind;
     Hash plugin;
-    Session(const char* path,const char* target):plugin(initialize(path)) {
+    // on_demand: grow GPU memory as needed instead of reserving most of the card,
+    // because GROMACS allocates on the same device.
+    Session(const char* path,const char* target,bool on_demand=false):plugin(initialize(path)) {
         ARGS(Client_Create,c);
+        PJRT_NamedValue option{};
+        option.struct_size=PJRT_NamedValue_STRUCT_SIZE;
+        option.name="preallocate"; option.name_size=11;
+        option.type=PJRT_NamedValue_kBool; option.bool_value=false; option.value_size=1;
+        if (on_demand) { c.create_options=&option; c.num_options=1; }
         CALL(Client_Create,c);
         client.reset(c.client);
         ARGS(Client_PlatformName,p);
@@ -134,12 +141,29 @@ struct Header {
 };
 static_assert(sizeof(Header)==88);
 constexpr size_t limit=256u<<20;
-bool water(const Header& h) { return !memcmp(h.magic,"GMXH2O01",8); }
+// fp32 GPU programs: GMXH2F32 is the fixed O-H-H graph, GMXMLF32 any atom count with padded edges.
+bool single(const Header& h) { return !memcmp(h.magic,"GMXH2F32",8) || !memcmp(h.magic,"GMXMLF32",8); }
+bool water(const Header& h) { return !memcmp(h.magic,"GMXH2F32",8) || !memcmp(h.magic,"GMXH2O01",8); }
 void validate(const Header& h) {
-    require(!memcmp(h.magic,"GMXPAIR1",8) || water(h),"unknown model package");
+    require(!memcmp(h.magic,"GMXPAIR1",8) || water(h) || single(h),"unknown model package");
     if(water(h)) require(h.atoms==3 && h.capacity==6 && h.strain==1,"invalid OHH specialization");
     require(h.atoms && h.atoms<=1000000 && h.capacity && h.capacity<=16000000 &&
             h.strain<=1 && h.payload && h.payload<=limit,"invalid package dimensions");
+}
+Header readHeader(const void* bytes,size_t size) {
+    Header h{};
+    require(bytes && size>=sizeof h+32,"truncated package");
+    memcpy(&h,bytes,sizeof h);
+    validate(h);
+    return h;
+}
+// Header of a complete package whose digest matches.
+Header openPackage(const void* bytes,size_t size) {
+    const Header h=readHeader(bytes,size);
+    require(size==sizeof h+h.payload+32,"package length mismatch");
+    const auto hash=sha(bytes,size-32);
+    require(!memcmp(hash.data(),static_cast<const char*>(bytes)+size-32,32),"package digest mismatch");
+    return h;
 }
 void verifyOutput(PJRT_LoadedExecutable* loaded, const Header& h) {
     ARGS(LoadedExecutable_GetExecutable,g);
@@ -152,7 +176,7 @@ void verifyOutput(PJRT_LoadedExecutable* loaded, const Header& h) {
     ARGS(Executable_OutputDimensions,d);
     d.executable=g.executable;
     CALL(Executable_OutputDimensions,d);
-    require(t.num_output_types==1 && t.output_types[0]==PJRT_Buffer_Type_F64 &&
+    require(t.num_output_types==1 && t.output_types[0]==(single(h)?PJRT_Buffer_Type_F32:PJRT_Buffer_Type_F64) &&
             d.num_outputs==1 && d.dim_sizes[0]==1 && d.dims[0]==1+3*h.atoms+9*h.strain,
             "wrong PJRT output layout");
 }

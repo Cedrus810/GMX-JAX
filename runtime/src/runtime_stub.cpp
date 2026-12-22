@@ -26,7 +26,7 @@ gmx_nnpot_aot_status_t gmx_nnpot_aot_load(const gmx_nnpot_aot_load_args_t* args)
     }
     *args->out_handle = nullptr;
     return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED,
-                     "native PJRT runtime load is not implemented yet (pending P0 B1/B2)");
+                     "built without PJRT headers");
 }
 
 gmx_nnpot_aot_status_t gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* args) {
@@ -36,7 +36,7 @@ gmx_nnpot_aot_status_t gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* args)
     }
     *args->out_binding = nullptr;
     return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED,
-                     "native PJRT runtime bind is not implemented yet");
+                     "built without PJRT headers");
 }
 
 gmx_nnpot_aot_status_t gmx_nnpot_aot_enqueue(const gmx_nnpot_aot_enqueue_args_t* args) {
@@ -45,7 +45,19 @@ gmx_nnpot_aot_status_t gmx_nnpot_aot_enqueue(const gmx_nnpot_aot_enqueue_args_t*
                          "invalid gmx_nnpot_aot_enqueue_args_t");
     }
     return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED,
-                     "native PJRT runtime enqueue is not implemented yet");
+                     "built without PJRT headers");
+}
+
+gmx_nnpot_aot_status_t gmx_nnpot_aot_package_info(const void*, size_t, gmx_nnpot_aot_package_info_t*) {
+    return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED, "built without PJRT headers");
+}
+
+gmx_nnpot_aot_status_t gmx_nnpot_aot_set_graph(gmx_nnpot_aot_binding_t*, const gmx_nnpot_aot_graph_t*) {
+    return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED, "built without PJRT headers");
+}
+
+gmx_nnpot_aot_status_t gmx_nnpot_aot_launch(gmx_nnpot_aot_binding_t*, const gmx_nnpot_aot_step_t*) {
+    return set_error(GMX_NNPOT_AOT_ERR_NOT_IMPLEMENTED, "built without PJRT headers");
 }
 
 void gmx_nnpot_aot_release_binding(gmx_nnpot_aot_binding_t*) {}

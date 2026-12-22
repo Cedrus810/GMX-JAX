@@ -8,9 +8,23 @@ static std::string readFile(const char* path) {
     require(bool(f.read(data.data(),data.size())),"short read");
     return data;
 }
+// Package kinds by command-line flag.
+static const char* magicFor(const char* flag) {
+    static constexpr const char* kinds[][2]={
+        {"","GMXPAIR1"},                       // fp64 pair fixture
+        {"--mp-small-ohh","GMXH2O01"},         // fp64 fixed O-H-H graph
+        {"--mp-small-ohh-f32","GMXH2F32"},     // fp32 fixed O-H-H graph
+        {"--f32","GMXMLF32"}};                 // fp32, any atom count, padded edges
+    for (const auto& kind:kinds) if (!strcmp(flag,kind[0])) return kind[1];
+    throw std::invalid_argument("unknown package kind");
+}
 int main(int argc,char** v) try {
-    require(argc==3 || argc==9 || (argc==10 && !strcmp(v[9],"--mp-small-ohh")),"pack PLUGIN TARGET [MLIR OPTIONS N C STRAIN OUT]");
-    Session s(v[1],v[2]);
+    require(argc==3 || argc==9 || argc==10,
+            "pack PLUGIN TARGET [MLIR OPTIONS N C STRAIN OUT [--mp-small-ohh|--mp-small-ohh-f32|--f32]]");
+    Header h{};
+    memcpy(h.magic,magicFor(argc==10 ? v[9] : ""),8);
+    require(!single(h) || !strcmp(v[2],"cuda"),"fp32 programs target cuda");
+    Session s(v[1],v[2],single(h));
     std::cout<<"device="<<s.kind<<" PJRT=0."<<api->pjrt_api_version.minor_version<<std::endl;
     if (argc==3) return 0;
     auto text=readFile(v[3]), opts=readFile(v[4]);
@@ -33,8 +47,6 @@ int main(int argc,char** v) try {
     std::unique_ptr<PJRT_SerializedExecutable,decltype(b.serialized_executable_deleter)>
         bytes(b.serialized_executable,b.serialized_executable_deleter);
     require(b.serialized_bytes_size<=limit,"executable too large");
-    Header h{};
-    memcpy(h.magic,argc==10 ? "GMXH2O01" : "GMXPAIR1",8);
     h.atoms=std::stoul(v[5]); h.capacity=std::stoul(v[6]); h.strain=std::stoul(v[7]);
     h.plugin=s.plugin; h.device=sha(s.kind.data(),s.kind.size());
     h.payload=b.serialized_bytes_size;

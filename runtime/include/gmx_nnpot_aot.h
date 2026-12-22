@@ -23,7 +23,7 @@ extern "C" {
  */
 
 #define GMX_NNPOT_AOT_ABI_MAJOR 0u
-#define GMX_NNPOT_AOT_ABI_MINOR 1u
+#define GMX_NNPOT_AOT_ABI_MINOR 2u
 
 typedef struct gmx_nnpot_aot_handle gmx_nnpot_aot_handle_t;
 typedef struct gmx_nnpot_aot_binding gmx_nnpot_aot_binding_t;
@@ -123,14 +123,56 @@ typedef struct gmx_nnpot_aot_enqueue_args {
     void* signal_event;
 } gmx_nnpot_aot_enqueue_args_t;
 
-/* P0 synchronous reference: serial calls per model, host F64 and U8 mask,
- * contiguous byte strides (or all zero), EF or EFS matching the package.
- * Inputs/outputs must be distinct. Bind once, enqueue repeatedly. No JIT.
- * CUDA streams, device pointers and events are not accepted by this path. */
+typedef struct gmx_nnpot_aot_package_info {
+    size_t struct_size;
+    gmx_nnpot_aot_dtype_t precision; /* F32: GPU path, F64: host reference */
+    uint32_t num_atoms;
+    uint32_t edge_capacity;
+} gmx_nnpot_aot_package_info_t;
+
+/* Directed edges, host arrays: src receives from dst,
+ * d = x_src - x_dst + shifts @ box. Edges beyond the model cutoff are allowed
+ * and contribute zero, so one graph can serve several steps. */
+typedef struct gmx_nnpot_aot_graph {
+    size_t struct_size;
+    uint32_t num_edges;
+    const int32_t* src;    /* [num_edges] */
+    const int32_t* dst;    /* [num_edges] */
+    const int32_t* shifts; /* [num_edges, 3] */
+} gmx_nnpot_aot_graph_t;
+
+/* One GPU step. Device pointers are contiguous float arrays in the CUDA
+ * context of the bound stream. */
+typedef struct gmx_nnpot_aot_step {
+    size_t struct_size;
+    const float* positions; /* device [N, 3], unchanged until the outputs are written */
+    const float* box;       /* host [3, 3], uploaded only when it changes */
+    float* forces;          /* device [N, 3] */
+    float* energy;          /* device [1] or null */
+    float* strain_deriv;    /* device [3, 3] or null */
+    void* wait_event;       /* cudaEvent_t, or null: start after the work queued on the stream */
+    void* signal_event;     /* cudaEvent_t recorded after the outputs, or null */
+} gmx_nnpot_aot_step_t;
+
+/* Reads the header of a package without loading it or verifying its digest. */
+gmx_nnpot_aot_status_t gmx_nnpot_aot_package_info(const void* package_bytes, size_t package_size,
+                                                  gmx_nnpot_aot_package_info_t* info);
+
+/* Both paths: load, then bind. The precision of the package selects the path.
+ * bind needs cuda_stream for F32 packages and null for F64 packages. */
 gmx_nnpot_aot_status_t gmx_nnpot_aot_load(const gmx_nnpot_aot_load_args_t* args);
 
 gmx_nnpot_aot_status_t gmx_nnpot_aot_bind(const gmx_nnpot_aot_bind_args_t* args);
 
+/* GPU path. set_graph once per pair search, launch once per step. launch does
+ * not wait for the GPU, except that at most two steps are outstanding; an
+ * execution failure is reported by a later call. */
+gmx_nnpot_aot_status_t gmx_nnpot_aot_set_graph(gmx_nnpot_aot_binding_t* binding, const gmx_nnpot_aot_graph_t* graph);
+
+gmx_nnpot_aot_status_t gmx_nnpot_aot_launch(gmx_nnpot_aot_binding_t* binding, const gmx_nnpot_aot_step_t* step);
+
+/* Host reference path: synchronous, serial calls per model, contiguous host
+ * F64 tensors and U8 mask, outputs matching the package. No events. */
 gmx_nnpot_aot_status_t gmx_nnpot_aot_enqueue(const gmx_nnpot_aot_enqueue_args_t* args);
 
 void gmx_nnpot_aot_release_binding(gmx_nnpot_aot_binding_t* binding);
