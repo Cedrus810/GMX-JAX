@@ -117,3 +117,7 @@ cmake -S . -B build \
   -DPJRT_INCLUDE_DIR=/path/to/xla/xla/pjrt/c
 cmake --build build -j
 ```
+
+## 许可证
+
+本项目的原创代码采用 [MIT 许可证](LICENSE)。随仓库分发的第三方代码、模型和数据保留各自的许可证。
